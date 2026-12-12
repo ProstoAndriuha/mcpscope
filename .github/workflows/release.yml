@@ -44,6 +44,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           mkdir -p dist
           if [ "$ARCHIVE" = "zip" ]; then
@@ -81,6 +82,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           gh release create "$TAG" artifacts/* \
             --title "mcpscope $TAG" \
