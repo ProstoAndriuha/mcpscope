@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new feature or improvement for mcpscope
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow or debugging pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How should it work in the CLI or TUI?
+    validations:
+      required: true

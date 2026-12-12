@@ -1,0 +1,23 @@
+name: New Rule / Model / Transport Adapter
+description: Propose a new diagnostic rule, LLM pricing profile, or MCP transport adapter
+title: "[integration]: "
+labels: ["integration", "help wanted"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Extension type
+      options:
+        - Diagnostic Rule (src/rules)
+        - LLM Pricing Profile (src/pricing)
+        - Transport Adapter (src/transport)
+        - Export Format (src/session)
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & acceptance criteria
+      description: Describe the rule pattern, pricing rates, or transport protocol details.
+    validations:
+      required: true
