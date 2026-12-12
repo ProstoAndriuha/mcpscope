@@ -1,0 +1,5 @@
+# Intentional synthetic secret strings for demo mode and secret-leak unit tests
+ignore_paths = [
+  "src/demo/mod.rs",
+  "src/rules/mod.rs",
+]
