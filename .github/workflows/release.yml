@@ -85,5 +85,6 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           gh release create "$TAG" artifacts/* \
+            --repo "$REPO" \
             --title "mcpscope $TAG" \
             --generate-notes
