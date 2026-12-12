@@ -8,26 +8,7 @@
 
 Debugging JSON-RPC 2.0, SSE streams, tool calls, token bloat, and accidental secret leaks in raw terminal logs is painful. `mcpscope` gives you a fast, zero-cloud `ratatui` terminal UI — inspired by `k9s`, `lazygit`, and `posting` — built specifically for Model Context Protocol (MCP) servers and AI coding agents (Claude Code, Codex, Grok for Builders, Cursor, and custom agents).
 
-```text
-┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ mcpscope  LIVE  PROXY 127.0.0.1:8787 → http://127.0.0.1:3000 │ Events: 15 │ Tokens: 8,412 │ $0.0841 │ Alerts: 3 │
-└─────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌─ Timeline [All] (15) ─────────────────────────┐┌─ Inspector [Tab] ──────────────────────────────┐
-│   1 → REQ initialize:claude-code        -  71t││ Payload | Alerts (3) | Stats & Cost            │
-│   2 ← RES initialize:claude-code     85ms  68t│├────────────────────────────────────────────────┤
-│   4 → REQ tools/list                    -  18t││ Method: tools/call:read_env   RPC ID: 6        │
-│   5 ← RES tools/list                140ms 162t││ Direction: Server → Client   Latency: 180 ms   │
-│   8 → REQ tools/call:query_logs         -  34t││                                                │
-│   9 ← RES tools/call:query_logs    2350ms 5840t││ [CRIT] Potential OpenAI / Anthropic API Key leak│
-│  11 ← ERR tools/call:run_sql        290ms  61t││ [CRIT] Potential xAI (Grok) API Key leak       │
-│▸ 13 ← RES tools/call:read_env       180ms  92t││ ────────────────────────────────────────────── │
-│  15 ← RES resources/read            160ms  54t││ {                                              │
-│                                               ││   "jsonrpc": "2.0",                            │
-│                                               ││   "id": 6,                                     │
-│                                               ││   "result": { ... }                            │
-└───────────────────────────────────────────────┘└────────────────────────────────────────────────┘
- [j/k] nav  [Tab] pane  [1-4] filter  [/] search  [m] model  [r] replay  [e] export  [p] pause  [q] quit
-```
+![MCPScope live TUI demo](docs/demo.gif)
 
 ## Why mcpscope?
 
