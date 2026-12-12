@@ -1,0 +1,23 @@
+name: RepoGuard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  repoguard:
+    name: Security & Hygiene Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run RepoGuard
+        uses: ProstoAndriuha/repoguard@0f1ae7d055b5ff1e7749a1abc0a6981d723902a3 # v0.1.0
+        with:
+          format: github
+          fail-on: error
