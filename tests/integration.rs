@@ -148,3 +148,176 @@ async fn http_proxy_captures_json_and_sse_and_supports_replay() {
         serde_json::json!("pong")
     );
 }
+
+#[test]
+fn secret_leak_rule_detects_formats_in_requests_and_responses() {
+    use mcpscope::protocol::{FrameCorrelator, TransportKind};
+    use mcpscope::rules::RuleEngine;
+
+    // Synthetic values shaped like the real credential formats.
+    let secrets: Vec<String> = vec![
+        format!("ghp_{}", "A1b2".repeat(9)),
+        format!("github_pat_{}", "Ab1_".repeat(21)),
+        format!("sk_live_{}", "aB3".repeat(8)),
+        format!("sk-ant-api03-{}", "x1Y2".repeat(8)),
+        "AKIAIOSFODNN7EXAMPLE".to_string(),
+        format!("xai-{}", "g7H8".repeat(10)),
+        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0".to_string(),
+    ];
+
+    for secret in &secrets {
+        // Leaked inside request arguments (environment style payload).
+        let mut corr = FrameCorrelator::new();
+        let request = corr.ingest_value(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "run_env", "arguments": { "env": { "TOKEN": secret } } }
+            }),
+            200,
+            Direction::ClientToServer,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        );
+        let findings = RuleEngine::default().evaluate(&request);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "secret-leak"),
+            "request carrying {secret} was not flagged: {findings:?}"
+        );
+        for finding in findings.iter().filter(|f| f.rule_id == "secret-leak") {
+            assert!(
+                !finding.detail.contains(secret.as_str()),
+                "finding detail leaked the secret: {}",
+                finding.detail
+            );
+        }
+
+        // Leaked inside a tool response.
+        let mut corr = FrameCorrelator::new();
+        let response = corr.ingest_value(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": { "content": [{ "type": "text", "text": format!("got {secret}") }] }
+            }),
+            200,
+            Direction::ServerToClient,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        );
+        let findings = RuleEngine::default().evaluate(&response);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "secret-leak"),
+            "response carrying {secret} was not flagged: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn secret_leak_rule_ignores_benign_payloads() {
+    use mcpscope::protocol::{FrameCorrelator, TransportKind};
+    use mcpscope::rules::RuleEngine;
+
+    let benign = [
+        "tools/list returned 42 tools",
+        "please run task_live_example_value_1234567890",
+        "set sk_live_short in the example config",
+        "Bearer bonds are financial instruments",
+        "AKIA123SHORT should not match",
+        "pk_live_aB3aB3aB3aB3aB3aB3aB3aB3 is a publishable key",
+    ];
+    for text in benign {
+        let mut corr = FrameCorrelator::new();
+        let event = corr.ingest_value(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "content": [{ "type": "text", "text": text }] }
+            }),
+            120,
+            Direction::ServerToClient,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        );
+        let findings = RuleEngine::default().evaluate(&event);
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "secret-leak"),
+            "false positive for {text:?}: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn jsonl_export_redacts_secrets_without_corrupting_json() {
+    use mcpscope::protocol::{FrameCorrelator, TransportKind};
+
+    let gh_token = format!("github_pat_{}", "Ab1_".repeat(21));
+    let stripe_key = format!("sk_live_{}", "aB3".repeat(8));
+
+    let mut corr = FrameCorrelator::new();
+    let mut session = Session::new();
+    session.push(
+        corr.ingest_value(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "run_env", "arguments": { "env": { "GITHUB_TOKEN": gh_token.clone() } } }
+            }),
+            200,
+            Direction::ClientToServer,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        ),
+    );
+    session.push(corr.ingest_value(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "content": [{ "type": "text", "text": format!("stripe={stripe_key}") }] }
+        }),
+        200,
+        Direction::ServerToClient,
+        TransportKind::Stdio,
+        chrono::Utc::now(),
+    ));
+
+    let trace_file = NamedTempFile::new().unwrap();
+    session.save_jsonl(trace_file.path()).unwrap();
+    let exported = std::fs::read_to_string(trace_file.path()).unwrap();
+
+    assert!(!exported.contains(&gh_token), "export leaked GitHub token");
+    assert!(!exported.contains(&stripe_key), "export leaked Stripe key");
+    assert!(exported.contains("[REDACTED: GitHub Fine-Grained Personal Access Token]"));
+    assert!(exported.contains("[REDACTED: Stripe API Key]"));
+
+    // JSON structure survives: each line parses and nested paths resolve.
+    // (Lines are serialized `McpEvent`s, so the frame lives under `payload`.)
+    let mut lines = exported.lines();
+    let first: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(first["method"], "tools/call");
+    assert_eq!(
+        first["payload"]["params"]["arguments"]["env"]["GITHUB_TOKEN"],
+        "[REDACTED: GitHub Fine-Grained Personal Access Token]"
+    );
+    let second: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(second["payload"]["result"]["content"][0]["type"], "text");
+    assert!(second["payload"]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("stripe=[REDACTED: Stripe API Key]"));
+
+    // A redacted trace still loads and still reports the leak.
+    let loaded = Session::load_jsonl(trace_file.path()).unwrap();
+    assert_eq!(loaded.events.len(), 2);
+    assert!(loaded.has_secret_leak());
+
+    // append_jsonl (used by the proxy/wrap transports) redacts too.
+    let append_file = NamedTempFile::new().unwrap();
+    Session::append_jsonl(append_file.path(), &session.events[1]).unwrap();
+    let appended = std::fs::read_to_string(append_file.path()).unwrap();
+    assert!(!appended.contains(&stripe_key), "appended trace leaked key");
+    let parsed: serde_json::Value = serde_json::from_str(appended.trim()).unwrap();
+    assert_eq!(parsed["payload"]["result"]["content"][0]["type"], "text");
+}

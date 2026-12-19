@@ -82,13 +82,44 @@ struct SecretPattern {
     regex: Regex,
 }
 
+/// Name of the placeholder pattern that matches our own redaction marker.
+///
+/// Exported (JSONL) traces have their secrets replaced with
+/// `[REDACTED: <kind>]`. Matching the marker on reload lets `analyze
+/// --fail-on-leak` and the TUI alerts tab still report that a secret had
+/// been present in the original traffic, without the secret itself.
+const REDACTED_MARKER_NAME: &str = "Previously Redacted Secret";
+
 fn secret_patterns() -> &'static [SecretPattern] {
     static PATTERNS: OnceLock<Vec<SecretPattern>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
+        // Order matters: more specific patterns come first so that, when
+        // ranges overlap (e.g. `sk-ant-...` also matches the generic OpenAI
+        // `sk-...` shape), the specific name wins. `evaluate` drops any
+        // match that overlaps an already-accepted one.
         vec![
             SecretPattern {
-                name: "OpenAI / Anthropic API Key",
-                regex: Regex::new(r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
+                name: "GitHub Fine-Grained Personal Access Token",
+                regex: Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap(),
+            },
+            SecretPattern {
+                name: "Stripe API Key",
+                // `sk_*` (secret) and `rk_*` (restricted) keys only.
+                // `pk_*` publishable keys are designed to be public, so
+                // flagging them would be a false positive.
+                regex: Regex::new(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b").unwrap(),
+            },
+            SecretPattern {
+                name: "Stripe Webhook Secret",
+                regex: Regex::new(r"\bwhsec_[A-Za-z0-9]{16,}\b").unwrap(),
+            },
+            SecretPattern {
+                name: "Anthropic API Key",
+                regex: Regex::new(r"\bsk-ant-(?:api\d+-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
+            },
+            SecretPattern {
+                name: "OpenAI API Key",
+                regex: Regex::new(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
             },
             SecretPattern {
                 name: "xAI (Grok) API Key",
@@ -104,28 +135,140 @@ fn secret_patterns() -> &'static [SecretPattern] {
             },
             SecretPattern {
                 name: "AWS Access Key ID",
-                regex: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+                regex: Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
             },
             SecretPattern {
                 name: "Private Key Block",
-                regex: Regex::new(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----").unwrap(),
+                regex: Regex::new(
+                    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)?",
+                )
+                .unwrap(),
             },
             SecretPattern {
                 name: "Bearer Authorization Token",
-                regex: Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._-]{24,}").unwrap(),
+                regex: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}").unwrap(),
+            },
+            SecretPattern {
+                name: REDACTED_MARKER_NAME,
+                regex: Regex::new(r"\[REDACTED: [^\]]+\]").unwrap(),
             },
         ]
     })
 }
 
-fn redact_match(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.len() <= 10 {
-        return "***".to_string();
+/// Replacement text for a matched secret. The placeholder deliberately
+/// contains none of the secret material, so it never re-matches a
+/// credential pattern and redaction is idempotent.
+fn redaction_placeholder(name: &str, matched: &str) -> String {
+    if name == "Bearer Authorization Token" {
+        // Keep the scheme word so surrounding log/JSON text stays readable.
+        format!("Bearer [REDACTED: {name}]")
+    } else {
+        let _ = matched;
+        format!("[REDACTED: {name}]")
     }
-    let head: String = chars[..6].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}...{tail}")
+}
+
+/// Replace every secret-shaped substring in `text` with a redaction
+/// placeholder. Used for free-form text (stderr lines, error messages).
+pub fn redact_secrets_in_str(text: &str) -> String {
+    let mut out = text.to_string();
+    for pattern in secret_patterns() {
+        if pattern.name == REDACTED_MARKER_NAME {
+            continue; // already a placeholder; keep it as the marker
+        }
+        let name = pattern.name;
+        out = pattern
+            .regex
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                redaction_placeholder(name, caps.get(0).map_or("", |m| m.as_str()))
+            })
+            .into_owned();
+    }
+    out
+}
+
+/// Return a copy of a JSON value with every secret-shaped substring in
+/// string values (and object keys) replaced by a redaction placeholder.
+///
+/// Redacting the parsed `Value` tree - rather than regexing serialized
+/// JSON text - guarantees the result still serializes to valid JSON with
+/// the same structure: only characters inside strings change.
+pub fn redact_secrets(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(redact_secrets_in_str(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_secrets).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (redact_secrets_in_str(k), redact_secrets(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Return a copy of `event` safe to display or export: payload, method,
+/// target name and RPC id have any secret-shaped substrings redacted.
+/// The in-memory original is untouched (replay keeps working locally).
+pub fn redacted_event(event: &McpEvent) -> McpEvent {
+    let mut redacted = event.clone();
+    redacted.payload = redact_secrets(&event.payload);
+    redacted.method = redact_secrets_in_str(&event.method);
+    redacted.target_name = event.target_name.as_deref().map(redact_secrets_in_str);
+    redacted.rpc_id = event.rpc_id.as_deref().map(redact_secrets_in_str);
+    redacted
+}
+
+/// Short, non-sensitive prefix of a matched secret for triage messages,
+/// e.g. `ghp_`, `github_pat_`, `sk-ant-`, `AKIA`. Never includes any
+/// entropy-bearing characters beyond the well-known type prefix.
+fn secret_prefix(raw: &str) -> String {
+    if raw.to_ascii_lowercase().starts_with("bearer") {
+        return "Bearer".to_string();
+    }
+    if raw.starts_with("[REDACTED:") {
+        return "[REDACTED]".to_string();
+    }
+    // Only well-known, non-entropy type prefixes are ever shown. Anything
+    // past the prefix is credential material and stays out of messages.
+    const KNOWN_PREFIXES: &[&str] = &[
+        "github_pat_",
+        "-----BEGIN",
+        "sk-ant-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "sk-proj-",
+        "whsec_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "xai-",
+        "sk-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+    ];
+    for prefix in KNOWN_PREFIXES {
+        if raw.starts_with(prefix) {
+            return (*prefix).to_string();
+        }
+    }
+    raw.chars().take(4).collect()
+}
+
+fn redact_match(raw: &str, name: &str) -> String {
+    if name == REDACTED_MARKER_NAME {
+        // Already a placeholder - safe to quote verbatim.
+        return raw.to_string();
+    }
+    // Intentionally reveals no secret characters beyond the type prefix
+    // (the previous head/tail excerpt leaked the last 4 characters).
+    format!("{}... [REDACTED: {}]", secret_prefix(raw), name)
 }
 
 impl DiagnosticRule for SecretLeakRule {
@@ -136,23 +279,40 @@ impl DiagnosticRule for SecretLeakRule {
     fn evaluate(&self, event: &McpEvent) -> Vec<Finding> {
         let serialized = serde_json::to_string(&event.payload).unwrap_or_default();
         let mut findings = Vec::new();
+        // Byte ranges already reported, so overlapping shapes (e.g. the
+        // generic OpenAI pattern also matching an Anthropic key) produce
+        // a single finding named after the most specific pattern.
+        let mut accepted: Vec<(usize, usize)> = Vec::new();
 
         for pattern in secret_patterns() {
-            if let Some(m) = pattern.regex.find(&serialized) {
+            for m in pattern.regex.find_iter(&serialized) {
+                if accepted
+                    .iter()
+                    .any(|&(start, end)| m.start() < end && start < m.end())
+                {
+                    continue;
+                }
+                accepted.push((m.start(), m.end()));
+                let title = if pattern.name == REDACTED_MARKER_NAME {
+                    "Previously redacted secret in exported trace".to_string()
+                } else {
+                    format!("Potential {} leak", pattern.name)
+                };
                 findings.push(Finding {
                     rule_id: self.id().to_string(),
                     event_seq: event.seq,
                     severity: Severity::Critical,
-                    title: format!("Potential {} leak", pattern.name),
+                    title,
                     detail: format!(
                         "Matched `{}` inside `{}` ({} {}).",
-                        redact_match(m.as_str()),
+                        redact_match(m.as_str(), pattern.name),
                         event.display_method(),
                         event.direction.symbol(),
                         event.kind.label()
                     ),
                     remediation: "Scrub secrets before returning tool output to the LLM context, and rotate the exposed credential if it was sent to a remote model.".to_string(),
                 });
+                break; // one finding per pattern type, as before
             }
         }
         findings
@@ -265,7 +425,9 @@ impl DiagnosticRule for ProtocolErrorRule {
             event_seq: event.seq,
             severity: Severity::Warning,
             title: format!("MCP error in `{}`", event.display_method()),
-            detail: err_msg.chars().take(180).collect(),
+            // Redact before truncating so a secret straddling the cutoff
+            // cannot leak a partial fragment into the alert view.
+            detail: redact_secrets_in_str(err_msg).chars().take(180).collect(),
             remediation: "Inspect request arguments and server logs; consider returning structured, actionable error messages so the agent can self-correct.".to_string(),
         }]
     }
@@ -312,5 +474,256 @@ mod tests {
         let engine = RuleEngine::default();
         let findings = engine.evaluate(&event);
         assert!(findings.iter().any(|f| f.rule_id == "token-bloat"));
+    }
+
+    fn event_with_text(text: &str) -> McpEvent {
+        let mut corr = FrameCorrelator::new();
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "content": [{ "type": "text", "text": text }] }
+        });
+        corr.ingest_value(
+            payload,
+            100,
+            Direction::ServerToClient,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        )
+    }
+
+    fn secret_findings(text: &str) -> Vec<Finding> {
+        RuleEngine::default()
+            .evaluate(&event_with_text(text))
+            .into_iter()
+            .filter(|f| f.rule_id == "secret-leak")
+            .collect()
+    }
+
+    #[test]
+    fn detects_each_common_secret_format() {
+        // All values are synthetic, shaped like the real formats.
+        let cases: Vec<(String, &str)> = vec![
+            (format!("ghp_{}", "A1b2".repeat(9)), "GitHub Personal Access"),
+            (
+                format!("github_pat_{}", "Ab1_".repeat(21)),
+                "GitHub Fine-Grained",
+            ),
+            (format!("gho_{}", "C3d4".repeat(9)), "GitHub Personal Access"),
+            (format!("sk_live_{}", "aB3".repeat(8)), "Stripe API Key"),
+            (format!("sk_test_{}", "aB3".repeat(8)), "Stripe API Key"),
+            (format!("rk_live_{}", "aB3".repeat(8)), "Stripe API Key"),
+            (format!("whsec_{}", "aB3".repeat(8)), "Stripe Webhook Secret"),
+            (
+                format!("sk-ant-api03-{}", "x1Y2".repeat(8)),
+                "Anthropic API Key",
+            ),
+            (format!("sk-ant-{}", "x1Y2".repeat(8)), "Anthropic API Key"),
+            (format!("sk-proj-{}", "p9Q8".repeat(8)), "OpenAI API Key"),
+            (format!("sk-{}", "m5N6".repeat(8)), "OpenAI API Key"),
+            (format!("xai-{}", "g7H8".repeat(10)), "xAI (Grok) API Key"),
+            // AWS documentation example access key id (16 chars after AKIA).
+            ("AKIAIOSFODNN7EXAMPLE".to_string(), "AWS Access Key ID"),
+            (format!("ASIA{}", "Z9Y8".repeat(4)), "AWS Access Key ID"),
+            (
+                format!("AIza{}", "sY5t-9_".repeat(5)),
+                "Google API Key",
+            ),
+            (
+                "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+                    .to_string(),
+                "Bearer Authorization Token",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
+                    .to_string(),
+                "Private Key Block",
+            ),
+        ];
+
+        for (secret, expected_title) in cases {
+            let findings = secret_findings(&format!("leaked credential: {secret}"));
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected exactly one finding for {expected_title}, got {findings:?}"
+            );
+            let finding = &findings[0];
+            assert!(
+                finding.title.contains(expected_title),
+                "title {:?} should mention {expected_title}",
+                finding.title
+            );
+            assert_eq!(finding.severity, Severity::Critical);
+            // The alert itself must not disclose the secret (or its tail).
+            assert!(
+                !finding.detail.contains(secret.as_str()),
+                "detail leaked the secret: {}",
+                finding.detail
+            );
+            // For the PEM case the last 4 chars are just the `-----`
+            // fence, which legitimately appears in the prefix; check a
+            // body fragment instead.
+            let probe = if secret.starts_with("-----") {
+                "MIIEvQIB"
+            } else {
+                &secret[secret.len() - 4..]
+            };
+            assert!(
+                !finding.detail.contains(probe),
+                "detail leaked part of the secret: {}",
+                finding.detail
+            );
+        }
+    }
+
+    #[test]
+    fn detects_secret_in_request_arguments() {
+        let mut corr = FrameCorrelator::new();
+        let secret = format!("github_pat_{}", "Ab1_".repeat(21));
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "run_env",
+                "arguments": { "env": { "GITHUB_TOKEN": secret } }
+            }
+        });
+        let event = corr.ingest_value(
+            payload,
+            200,
+            Direction::ClientToServer,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        );
+        let findings: Vec<_> = RuleEngine::default()
+            .evaluate(&event)
+            .into_iter()
+            .filter(|f| f.rule_id == "secret-leak")
+            .collect();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].title.contains("GitHub Fine-Grained"));
+    }
+
+    #[test]
+    fn overlapping_shapes_produce_a_single_finding() {
+        // `sk-ant-api03-...` also matches the generic OpenAI `sk-...`
+        // shape; the specific Anthropic name must win exactly once.
+        let secret = format!("sk-ant-api03-{}", "x1Y2".repeat(8));
+        let findings = secret_findings(&secret);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].title.contains("Anthropic"));
+    }
+
+    #[test]
+    fn benign_text_is_not_flagged() {
+        let cases = [
+            // Word-boundary guards: prefixes embedded in longer words.
+            "please run task_live_example_value_1234567890 for me",
+            "the skill-anthem catalogue is indexed",
+            // Too short to be the real credential shapes.
+            "set sk_live_short and ghp_tiny in the example",
+            "github_pat_short is only a placeholder name",
+            "AKIA123SHORT",
+            "AKIAabcdefghijklmnop", // lowercase is not an AWS key id
+            "xai-12345 is truncated",
+            "AIzaShortExample",
+            // Bearer requires a long token, not the English word.
+            "Bearer bonds are financial instruments yielding interest",
+            "send a Bearer token with the request",
+            // Stripe publishable keys are public by design.
+            "pk_live_aB3aB3aB3aB3aB3aB3aB3aB3 is meant to be shared",
+            // Documentation placeholders.
+            "replace <your-stripe-key-here> before deploying",
+            "sk-ant-short",
+            // Ordinary MCP traffic.
+            "tools/list returned 42 tools",
+        ];
+        for text in cases {
+            let findings = secret_findings(text);
+            assert!(
+                findings.is_empty(),
+                "false positive for {text:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_preserves_json_structure() {
+        let ghp = format!("ghp_{}", "A1b2".repeat(9));
+        let stripe = format!("sk_live_{}", "aB3".repeat(8));
+        let value = serde_json::json!({
+            "env": format!("GITHUB_TOKEN={ghp}"),
+            "nested": [stripe.clone(), 42, true, null, { "key": "plain" }],
+            "count": 3,
+        });
+
+        let redacted = redact_secrets(&value);
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains(&ghp), "{serialized}");
+        assert!(!serialized.contains(&stripe), "{serialized}");
+        assert!(serialized.contains("[REDACTED: GitHub Personal Access Token]"));
+        assert!(serialized.contains("[REDACTED: Stripe API Key]"));
+        // Surrounding non-secret text and non-string values survive.
+        assert!(serialized.contains("GITHUB_TOKEN="));
+        assert_eq!(redacted["nested"][1], 42);
+        assert_eq!(redacted["nested"][2], true);
+        assert!(redacted["nested"][3].is_null());
+        assert_eq!(redacted["count"], 3);
+        // Still valid JSON with the same shape.
+        let reparsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, redacted);
+        // Idempotent: redacting a redacted value changes nothing.
+        assert_eq!(redact_secrets(&redacted), redacted);
+    }
+
+    #[test]
+    fn redaction_handles_bearer_and_private_key_block() {
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payloadpart1234567890";
+        let text = format!("Authorization: Bearer {token}");
+        let redacted = redact_secrets_in_str(&text);
+        assert!(!redacted.contains(token), "{redacted}");
+        assert!(redacted.contains("Bearer [REDACTED: Bearer Authorization Token]"));
+
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCSECRET99";
+        let pem = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----");
+        let redacted = redact_secrets_in_str(&pem);
+        assert!(!redacted.contains(body), "{redacted}");
+        assert!(redacted.contains("[REDACTED: Private Key Block]"));
+    }
+
+    #[test]
+    fn redacted_marker_still_alerts_on_reload() {
+        let findings = secret_findings("value was [REDACTED: Stripe API Key]");
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].title.contains("Previously redacted"));
+    }
+
+    #[test]
+    fn protocol_error_detail_is_redacted() {
+        let mut corr = FrameCorrelator::new();
+        let secret = format!("ghp_{}", "A1b2".repeat(9));
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "error": { "code": -32603, "message": format!("upstream rejected {secret}") }
+        });
+        let event = corr.ingest_value(
+            payload,
+            120,
+            Direction::ServerToClient,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        );
+        let findings = RuleEngine::default().evaluate(&event);
+        let proto = findings
+            .iter()
+            .find(|f| f.rule_id == "protocol-error")
+            .expect("protocol-error finding");
+        assert!(!proto.detail.contains(&secret), "{}", proto.detail);
+        assert!(proto
+            .detail
+            .contains("[REDACTED: GitHub Personal Access Token]"));
     }
 }

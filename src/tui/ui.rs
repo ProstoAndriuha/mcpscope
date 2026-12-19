@@ -341,8 +341,12 @@ fn render_payload_tab(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(MUTED),
     ));
 
-    let pretty =
-        serde_json::to_string_pretty(&ev.payload).unwrap_or_else(|_| ev.payload.to_string());
+    // Display a redacted copy: the inspector must never print a live
+    // credential, but the in-memory event (used for replay) is untouched.
+    // Redacting the parsed Value keeps the pretty-printed JSON valid.
+    let redacted_payload = crate::rules::redacted_event(ev).payload;
+    let pretty = serde_json::to_string_pretty(&redacted_payload)
+        .unwrap_or_else(|_| redacted_payload.to_string());
     for raw_line in pretty.lines() {
         lines.push(colorize_json_line(raw_line));
     }
@@ -357,8 +361,9 @@ fn render_payload_tab(frame: &mut Frame, area: Rect, app: &App) {
             ),
             Style::default().fg(ACCENT),
         ));
-        let paired_pretty = serde_json::to_string_pretty(&paired.payload)
-            .unwrap_or_else(|_| paired.payload.to_string());
+        let paired_redacted = crate::rules::redacted_event(paired).payload;
+        let paired_pretty = serde_json::to_string_pretty(&paired_redacted)
+            .unwrap_or_else(|_| paired_redacted.to_string());
         for raw_line in paired_pretty.lines().take(40) {
             lines.push(colorize_json_line(raw_line));
         }
@@ -706,4 +711,60 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pricing::MODELS;
+    use crate::protocol::{FrameCorrelator, TransportKind};
+    use crate::session::Session;
+    use crate::tui::TuiConfig;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn payload_tab_renders_redacted_secret() {
+        let secret = format!("sk_live_{}", "aB3".repeat(8));
+        let mut corr = FrameCorrelator::new();
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "content": [{ "type": "text", "text": secret }] }
+        });
+        let event = corr.ingest_value(
+            payload,
+            120,
+            Direction::ServerToClient,
+            TransportKind::Stdio,
+            chrono::Utc::now(),
+        );
+        let mut session = Session::new();
+        session.push(event);
+        let app = App::new(
+            session,
+            TuiConfig {
+                mode_label: "TEST".to_string(),
+                model_id: MODELS[0].id.to_string(),
+                replay_http_target: None,
+                export_path: "test.jsonl".to_string(),
+            },
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(!rendered.contains(&secret), "TUI leaked the secret");
+        assert!(
+            rendered.contains("[REDACTED: Stripe API Key]"),
+            "expected redaction placeholder in payload pane"
+        );
+    }
 }
