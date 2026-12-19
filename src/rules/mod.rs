@@ -1,6 +1,9 @@
-use crate::protocol::{FrameKind, McpEvent};
+use crate::config::Config;
+use crate::pricing::find_model;
+use crate::protocol::{Direction, FrameKind, McpEvent};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Severity level for a diagnostic finding.
@@ -44,6 +47,9 @@ pub trait DiagnosticRule: Send + Sync {
 /// Runs all registered diagnostic rules against incoming MCP events.
 pub struct RuleEngine {
     rules: Vec<Box<dyn DiagnosticRule>>,
+    ignored_tools: HashSet<String>,
+    max_token_budget: Option<usize>,
+    max_cost_budget_usd: Option<f64>,
 }
 
 impl Default for RuleEngine {
@@ -61,16 +67,101 @@ impl Default for RuleEngine {
                 }),
                 Box::new(ProtocolErrorRule),
             ],
+            ignored_tools: HashSet::new(),
+            max_token_budget: None,
+            max_cost_budget_usd: None,
         }
     }
 }
 
 impl RuleEngine {
+    /// Build a rule engine from a loaded `mcpscope.toml` config:
+    /// base rules plus custom leak rules, with ignored tools and budget thresholds applied.
+    pub fn from_config(config: &Config) -> Self {
+        let mut engine = Self::default();
+        for rule in &config.leak_rules {
+            let regex = Regex::new(&rule.pattern)
+                .expect("leak rule patterns are validated when the config is parsed");
+            engine.rules.push(Box::new(CustomLeakRule {
+                name: rule.name.clone(),
+                regex,
+            }));
+        }
+        engine.ignored_tools = config.ignored_tools.iter().cloned().collect();
+        engine.max_token_budget = config.max_token_budget;
+        engine.max_cost_budget_usd = config.max_cost_budget_usd;
+        engine
+    }
+
+    fn is_ignored(&self, event: &McpEvent) -> bool {
+        self.ignored_tools.iter().any(|tool| {
+            event.target_name.as_deref() == Some(tool.as_str()) || event.method == *tool
+        })
+    }
+
+    fn token_budget_finding(&self, event: &McpEvent) -> Option<Finding> {
+        let max = self.max_token_budget?;
+        if event.estimated_tokens > max {
+            Some(Finding {
+                rule_id: "token-budget".to_string(),
+                event_seq: event.seq,
+                severity: Severity::Warning,
+                title: format!("Token budget exceeded ({})", max),
+                detail: format!(
+                    "`{}` event uses ~{} tokens, above the max of {max}.",
+                    event.display_method(),
+                    event.estimated_tokens
+                ),
+                remediation: "Raise the configured max_token_budget or slim down the tool output."
+                    .to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn cost_budget_finding(&self, event: &McpEvent) -> Option<Finding> {
+        let max = self.max_cost_budget_usd?;
+        let (input_tokens, output_tokens) = match event.direction {
+            Direction::ClientToServer => (event.estimated_tokens, 0),
+            Direction::ServerToClient => (0, event.estimated_tokens),
+            _ => (0, 0),
+        };
+        let model = find_model("claude-sonnet-4");
+        let cost = model.estimate_cost(input_tokens, output_tokens);
+        if cost > max {
+            Some(Finding {
+                rule_id: "cost-budget".to_string(),
+                event_seq: event.seq,
+                severity: Severity::Warning,
+                title: format!("Cost budget exceeded (${:.6})", max),
+                detail: format!(
+                    "`{}` event estimates to ${cost:.6}, above the max of ${max:.6}.",
+                    event.display_method()
+                ),
+                remediation: "Switch to a cheaper model profile or reduce token usage.".to_string(),
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn evaluate(&self, event: &McpEvent) -> Vec<Finding> {
-        self.rules
+        if self.is_ignored(event) {
+            return Vec::new();
+        }
+        let mut findings: Vec<Finding> = self
+            .rules
             .iter()
             .flat_map(|rule| rule.evaluate(event))
-            .collect()
+            .collect();
+        if let Some(f) = self.token_budget_finding(event) {
+            findings.push(f);
+        }
+        if let Some(f) = self.cost_budget_finding(event) {
+            findings.push(f);
+        }
+        findings
     }
 }
 
@@ -156,6 +247,39 @@ impl DiagnosticRule for SecretLeakRule {
             }
         }
         findings
+    }
+}
+
+/// A user-defined leak rule loaded from `mcpscope.toml`.
+pub struct CustomLeakRule {
+    pub name: String,
+    pub regex: Regex,
+}
+
+impl DiagnosticRule for CustomLeakRule {
+    fn id(&self) -> &'static str {
+        "custom-leak"
+    }
+
+    fn evaluate(&self, event: &McpEvent) -> Vec<Finding> {
+        let serialized = serde_json::to_string(&event.payload).unwrap_or_default();
+        match self.regex.find(&serialized) {
+            Some(m) => vec![Finding {
+                rule_id: self.id().to_string(),
+                event_seq: event.seq,
+                severity: Severity::Critical,
+                title: format!("Potential {} leak", self.name),
+                detail: format!(
+                    "Matched `{}` inside `{}` ({} {}).",
+                    redact_match(m.as_str()),
+                    event.display_method(),
+                    event.direction.symbol(),
+                    event.kind.label()
+                ),
+                remediation: "Scrub the custom pattern value before returning tool output to the LLM context.".to_string(),
+            }],
+            None => Vec::new(),
+        }
     }
 }
 
