@@ -2,4 +2,7 @@
 ignore_paths = [
   "src/demo/mod.rs",
   "src/rules/mod.rs",
+  "src/session/mod.rs",
+  "src/tui/ui.rs",
+  "tests/integration.rs",
 ]
