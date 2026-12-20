@@ -1,3 +1,4 @@
+use crate::config::{self, Config};
 use crate::pricing::ModelPricing;
 use crate::protocol::{Direction, FrameKind, McpEvent};
 use crate::rules::{Finding, RuleEngine, Severity};
@@ -53,10 +54,16 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
+        let config = config::load_config(None).unwrap_or_default();
+        Self::new_with_config(&config)
+    }
+
+    /// Create a session that honors a loaded `mcpscope.toml` config.
+    pub fn new_with_config(config: &Config) -> Self {
         Self {
             events: Vec::new(),
             findings: Vec::new(),
-            engine: RuleEngine::default(),
+            engine: RuleEngine::from_config(config),
         }
     }
 
@@ -172,10 +179,17 @@ impl Session {
 
     /// Load a previously recorded `.jsonl` session and re-run all diagnostic rules.
     pub fn load_jsonl(path: impl AsRef<Path>) -> Result<Self> {
+        let config = config::load_config(None).unwrap_or_default();
+        Self::load_jsonl_with_config(path, &config)
+    }
+
+    /// Load a previously recorded `.jsonl` session and re-run all diagnostic rules,
+    /// honoring the given config.
+    pub fn load_jsonl_with_config(path: impl AsRef<Path>, config: &Config) -> Result<Self> {
         let file = File::open(path.as_ref())
             .with_context(|| format!("Failed to open {}", path.as_ref().display()))?;
         let reader = BufReader::new(file);
-        let mut session = Self::new();
+        let mut session = Self::new_with_config(config);
         for (idx, line) in reader.lines().enumerate() {
             let line = line?;
             let trimmed = line.trim();

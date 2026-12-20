@@ -1,3 +1,4 @@
+pub mod config;
 pub mod demo;
 pub mod pricing;
 pub mod protocol;
