@@ -331,13 +331,19 @@ async fn main() -> Result<()> {
 
         Commands::Models => {
             println!(
-                "{:<18} {:<18} {:<12} {:>10} {:>10}",
-                "ID", "NAME", "PROVIDER", "IN $/1M", "OUT $/1M"
+                "{:<23} {:<23} {:<12} {:>10} {:>10} {:>12}",
+                "ID", "NAME", "PROVIDER", "IN $/1M", "OUT $/1M", "CACHE $/1M"
             );
             for m in MODELS {
                 println!(
-                    "{:<18} {:<18} {:<12} {:>10.2} {:>10.2}",
-                    m.id, m.display_name, m.provider, m.input_per_million, m.output_per_million
+                    "{:<23} {:<23} {:<12} {:>10.2} {:>10.2} {:>12}",
+                    m.id,
+                    m.display_name,
+                    m.provider,
+                    m.input_per_million,
+                    m.output_per_million,
+                    m.cache_read_per_million()
+                        .map_or_else(|| "-".to_string(), |rate| format!("{rate:.3}"))
                 );
             }
         }
