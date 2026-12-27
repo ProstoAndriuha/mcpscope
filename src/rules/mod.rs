@@ -523,7 +523,7 @@ mod tests {
             (format!("sk-{}", "m5N6".repeat(8)), "OpenAI API Key"),
             (format!("xai-{}", "g7H8".repeat(10)), "xAI (Grok) API Key"),
             // AWS documentation example access key id (16 chars after AKIA).
-            ("AKIAIOSFODNN7EXAMPLE".to_string(), "AWS Access Key ID"),
+            (format!("AKIA{}", "IOSFODNN7EXAMPLE"), "AWS Access Key ID"),
             (format!("ASIA{}", "Z9Y8".repeat(4)), "AWS Access Key ID"),
             (
                 format!("AIza{}", "sY5t-9_".repeat(5)),

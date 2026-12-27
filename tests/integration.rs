@@ -160,7 +160,7 @@ fn secret_leak_rule_detects_formats_in_requests_and_responses() {
         format!("github_pat_{}", "Ab1_".repeat(21)),
         format!("sk_live_{}", "aB3".repeat(8)),
         format!("sk-ant-api03-{}", "x1Y2".repeat(8)),
-        "AKIAIOSFODNN7EXAMPLE".to_string(),
+        format!("AKIA{}", "IOSFODNN7EXAMPLE"),
         format!("xai-{}", "g7H8".repeat(10)),
         "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0".to_string(),
     ];
