@@ -1,6 +1,6 @@
 use crate::pricing::ModelPricing;
 use crate::protocol::{Direction, FrameKind, McpEvent};
-use crate::rules::{Finding, RuleEngine, Severity};
+use crate::rules::{redacted_event, Finding, RuleEngine, Severity};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,11 +160,17 @@ impl Session {
     }
 
     /// Export all events as newline-delimited JSON (`.jsonl`).
+    ///
+    /// Secrets are redacted before writing (see
+    /// [`crate::rules::redacted_event`]) so a shared trace cannot leak
+    /// credentials, while each line stays valid JSON with the original
+    /// structure. The placeholder still triggers `secret-leak` on load,
+    /// so `analyze --fail-on-leak` keeps working on exported traces.
     pub fn save_jsonl(&self, path: impl AsRef<Path>) -> Result<()> {
         let mut file = File::create(path.as_ref())
             .with_context(|| format!("Failed to create {}", path.as_ref().display()))?;
         for ev in &self.events {
-            let line = serde_json::to_string(ev)?;
+            let line = serde_json::to_string(&redacted_event(ev))?;
             writeln!(file, "{line}")?;
         }
         Ok(())
@@ -190,13 +196,16 @@ impl Session {
     }
 
     /// Append a single event to a `.jsonl` trace file on disk.
+    ///
+    /// Like [`Self::save_jsonl`], the event is written with secrets
+    /// redacted, so proxy/wrap trace files are safe to share or archive.
     pub fn append_jsonl(path: impl AsRef<Path>, event: &McpEvent) -> Result<()> {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path.as_ref())
             .with_context(|| format!("Failed to open {} for append", path.as_ref().display()))?;
-        let line = serde_json::to_string(event)?;
+        let line = serde_json::to_string(&redacted_event(event))?;
         writeln!(file, "{line}")?;
         Ok(())
     }
@@ -357,5 +366,43 @@ mod tests {
         assert_eq!(loaded.events.len(), 2);
         assert_eq!(loaded.events[0].method, "tools/list");
         assert_eq!(loaded.events[1].method, "tools/list");
+    }
+
+    #[test]
+    fn exported_jsonl_is_redacted_but_still_loads_and_alerts() {
+        let mut corr = FrameCorrelator::new();
+        let secret = format!("sk_live_{}", "aB3".repeat(8));
+        let event = corr
+            .ingest_json(
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":"key={secret}"}}]}}}}"#
+                ),
+                Direction::ServerToClient,
+                TransportKind::Stdio,
+            )
+            .unwrap();
+        let mut session = Session::new();
+        session.push(event);
+
+        let tmp = NamedTempFile::new().unwrap();
+        session.save_jsonl(tmp.path()).unwrap();
+        let exported = std::fs::read_to_string(tmp.path()).unwrap();
+        assert!(!exported.contains(&secret), "{exported}");
+        assert!(exported.contains("[REDACTED: Stripe API Key]"));
+        // Every exported line is still valid JSON with the same shape.
+        for line in exported.lines() {
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed["payload"]["result"]["content"][0]["type"], "text");
+        }
+
+        let loaded = Session::load_jsonl(tmp.path()).unwrap();
+        assert_eq!(loaded.events.len(), 1);
+        let text = loaded.events[0].payload["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("[REDACTED: Stripe API Key]"), "{text}");
+        // The redaction marker re-alerts, so --fail-on-leak still fires
+        // on an exported (sanitized) trace.
+        assert!(loaded.has_secret_leak());
     }
 }

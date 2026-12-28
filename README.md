@@ -15,7 +15,7 @@ Debugging JSON-RPC 2.0, SSE streams, tool calls, token bloat, and accidental sec
 - **Real-time interception**: Proxy HTTP / SSE / Streamable-HTTP MCP traffic (`mcpscope proxy`) or transparently wrap stdio MCP servers (`mcpscope wrap`).
 - **Interactive timeline & JSON inspector**: Correlates JSON-RPC `id`s automatically to show exact round-trip latency, paired request/response frames, and syntax-highlighted payloads.
 - **Token & cost visibility**: Tracks per-tool token burn and live USD cost across `Claude Sonnet 4`, `Claude Opus 4`, `GPT-5`, `GPT-4.1 mini`, `Grok 4`, `Gemini 2.5 Pro`, and `Gemini 2.5 Flash` (cycle with `m`).
-- **Built-in leak & bloat diagnostics**: Flags leaked API keys (`sk-`, `xai-`, `ghp_`, `AIza`, AWS keys, Bearer tokens, private keys), oversized tool outputs (>4k tokens), slow calls (>2s), and MCP `isError` failures.
+- **Built-in leak & bloat diagnostics**: Flags leaked API keys (`sk-`, `sk-ant-`, `sk_live_`, `xai-`, `ghp_`, `github_pat_`, `AIza`, AWS keys, Bearer tokens, private keys) and redacts them in the TUI inspector and exported `.jsonl` traces, oversized tool outputs (>4k tokens), slow calls (>2s), and MCP `isError` failures.
 - **Request replay**: Re-fire any captured JSON-RPC request directly from the TUI (`r`) or CLI (`mcpscope replay`) without re-running the whole agent loop.
 - **CI-ready analysis**: Run `mcpscope analyze trace.jsonl --fail-on-leak --format json` in automated pipelines.
 
