@@ -28,4 +28,4 @@ jobs:
           base: origin/${{ github.base_ref }}
           head: HEAD
           test-cmd: "cargo test --all-targets"
-          strict: "false"
+          strict: "true"
