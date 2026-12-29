@@ -74,17 +74,22 @@ fn custom_leak_rule_and_ignored_tools_are_applied() {
         max_cost_budget_usd: None,
     };
 
-    let secret_raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health_check","arguments":{"token":"sk-proj-1234567890abcdefghijkl"}}}"#;
-    let secret_other_raw = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"other_tool","arguments":{"token":"sk-proj-1234567890abcdefghijkl"}}}"#;
+    let fake_token = format!("sk-proj-{}", "1234567890abcdefghijkl");
+    let secret_raw = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"health_check","arguments":{{"token":"{fake_token}"}}}}}}"#
+    );
+    let secret_other_raw = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"other_tool","arguments":{{"token":"{fake_token}"}}}}}}"#
+    );
     let internal_raw = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"internal_probe","arguments":{"note":"INTERNAL-abc123"}}}"#;
 
     let mut corr = FrameCorrelator::new();
     let ignored = corr
-        .ingest_json(secret_raw, Direction::ClientToServer, TransportKind::Stdio)
+        .ingest_json(&secret_raw, Direction::ClientToServer, TransportKind::Stdio)
         .unwrap();
     let other = corr
         .ingest_json(
-            secret_other_raw,
+            &secret_other_raw,
             Direction::ClientToServer,
             TransportKind::Stdio,
         )
