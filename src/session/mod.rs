@@ -54,8 +54,7 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
-        let config = config::load_config(None).unwrap_or_default();
-        Self::new_with_config(&config)
+        Self::new_with_config(&Config::default())
     }
 
     /// Create a session that honors a loaded `mcpscope.toml` config.
@@ -118,7 +117,9 @@ impl Session {
     }
 
     pub fn has_secret_leak(&self) -> bool {
-        self.findings.iter().any(|f| f.rule_id == "secret-leak")
+        self.findings
+            .iter()
+            .any(|f| f.rule_id == "secret-leak" || f.rule_id == "custom-leak")
     }
 
     /// Compute per-method/tool token and latency breakdown sorted by total tokens descending.
@@ -185,7 +186,7 @@ impl Session {
 
     /// Load a previously recorded `.jsonl` session and re-run all diagnostic rules.
     pub fn load_jsonl(path: impl AsRef<Path>) -> Result<Self> {
-        let config = config::load_config(None).unwrap_or_default();
+        let config = config::load_config(None)?;
         Self::load_jsonl_with_config(path, &config)
     }
 

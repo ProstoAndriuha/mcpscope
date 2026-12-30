@@ -94,9 +94,11 @@ impl RuleEngine {
     }
 
     fn is_ignored(&self, event: &McpEvent) -> bool {
-        self.ignored_tools.iter().any(|tool| {
-            event.target_name.as_deref() == Some(tool.as_str()) || event.method == *tool
-        })
+        event.method == "tools/call"
+            && event
+                .target_name
+                .as_deref()
+                .is_some_and(|name| self.ignored_tools.contains(name))
     }
 
     fn token_budget_finding(&self, event: &McpEvent) -> Option<Finding> {
@@ -423,22 +425,23 @@ impl DiagnosticRule for CustomLeakRule {
 
     fn evaluate(&self, event: &McpEvent) -> Vec<Finding> {
         let serialized = serde_json::to_string(&event.payload).unwrap_or_default();
-        match self.regex.find(&serialized) {
-            Some(m) => vec![Finding {
+        if self.regex.is_match(&serialized) {
+            vec![Finding {
                 rule_id: self.id().to_string(),
                 event_seq: event.seq,
                 severity: Severity::Critical,
                 title: format!("Potential {} leak", self.name),
                 detail: format!(
-                    "Matched `{}` inside `{}` ({} {}).",
-                    redact_match(m.as_str(), &self.name),
+                    "Matched `[REDACTED: {}]` inside `{}` ({} {}).",
+                    self.name,
                     event.display_method(),
                     event.direction.symbol(),
                     event.kind.label()
                 ),
                 remediation: "Scrub the custom pattern value before returning tool output to the LLM context.".to_string(),
-            }],
-            None => Vec::new(),
+            }]
+        } else {
+            Vec::new()
         }
     }
 }

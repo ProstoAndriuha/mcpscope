@@ -54,7 +54,9 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
         }
         None => match std::fs::read_to_string(Config::DEFAULT_FILE) {
             Ok(text) => Config::parse(&text),
-            Err(_) => Ok(Config::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(err) => Err(err)
+                .with_context(|| format!("Failed to read config file {}", Config::DEFAULT_FILE)),
         },
     }
 }
