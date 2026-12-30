@@ -19,6 +19,7 @@ crossterm = "0.28"
 http-body-util = "0.1"
 hyper = { version = "1.5", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
+llm-prices = "=1.12.2"
 ratatui = "0.29"
 regex = "1.11"
 toml = "0.8"
