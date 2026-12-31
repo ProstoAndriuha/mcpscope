@@ -117,6 +117,41 @@ src/
 └── tui/        # Responsive ratatui terminal UI
 ```
 
+## Configuration (`mcpscope.toml`)
+
+`mcpscope` loads an optional `mcpscope.toml` from the working directory, or from a path given via `--config <path>`. The file is plain TOML and is used to define custom leak rules, ignored tools, and token/cost budget warnings. Top-level keys must appear before any `[[leak_rules]]` tables.
+
+```toml
+# Optional: warn when any event's estimated token count exceeds 5000
+max_token_budget = 5000
+
+# Optional: warn when any event's estimated cost exceeds $0.01
+max_cost_budget_usd = 0.01
+
+# Tool names that must be ignored by all diagnostic rules
+ignored_tools = ["health_check"]
+
+# Custom regex leak rules: each entry is matched against serialized event payloads
+[[leak_rules]]
+name = "InternalSecret"
+pattern = "INTERNAL-[A-Za-z0-9]+"
+
+[[leak_rules]]
+name = "InternalApiKey"
+pattern = "internal-api-[A-Za-z0-9_-]+"
+```
+
+Schema:
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `leak_rules` | array of tables (`[[leak_rules]]`) | Each table has `name` (finding title, e.g. `InternalSecret`) and `pattern` (Rust regular expression matched against the serialized event payload). Invalid patterns are rejected at load time. |
+| `ignored_tools` | array of strings | Tool names (e.g. the `params.name` of `tools/call`) for which all diagnostic rules are skipped. |
+| `max_token_budget` | integer | Emit a `token-budget` warning when an event's estimated token count exceeds this value. |
+| `max_cost_budget_usd` | float | Emit a `cost-budget` warning when an event's estimated cost (using the default model pricing) exceeds this USD value. |
+
+Custom leak rules produce `custom-leak` findings with `Critical` severity. Budget rules produce `token-budget` and `cost-budget` findings with `Warning` severity. A missing default file is not an error; only an explicitly passed `--config <path>` that cannot be read or parsed is.
+
 ## Contributing
 
 Contributions are very welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, test commands, and how to add a new diagnostic rule, pricing model, or transport adapter.

@@ -1,3 +1,4 @@
+use crate::config::{self, Config};
 use crate::pricing::ModelPricing;
 use crate::protocol::{Direction, FrameKind, McpEvent};
 use crate::rules::{redacted_event, Finding, RuleEngine, Severity};
@@ -53,10 +54,15 @@ impl Default for Session {
 
 impl Session {
     pub fn new() -> Self {
+        Self::new_with_config(&Config::default())
+    }
+
+    /// Create a session that honors a loaded `mcpscope.toml` config.
+    pub fn new_with_config(config: &Config) -> Self {
         Self {
             events: Vec::new(),
             findings: Vec::new(),
-            engine: RuleEngine::default(),
+            engine: RuleEngine::from_config(config),
         }
     }
 
@@ -111,7 +117,9 @@ impl Session {
     }
 
     pub fn has_secret_leak(&self) -> bool {
-        self.findings.iter().any(|f| f.rule_id == "secret-leak")
+        self.findings
+            .iter()
+            .any(|f| f.rule_id == "secret-leak" || f.rule_id == "custom-leak")
     }
 
     /// Compute per-method/tool token and latency breakdown sorted by total tokens descending.
@@ -178,10 +186,17 @@ impl Session {
 
     /// Load a previously recorded `.jsonl` session and re-run all diagnostic rules.
     pub fn load_jsonl(path: impl AsRef<Path>) -> Result<Self> {
+        let config = config::load_config(None)?;
+        Self::load_jsonl_with_config(path, &config)
+    }
+
+    /// Load a previously recorded `.jsonl` session and re-run all diagnostic rules,
+    /// honoring the given config.
+    pub fn load_jsonl_with_config(path: impl AsRef<Path>, config: &Config) -> Result<Self> {
         let file = File::open(path.as_ref())
             .with_context(|| format!("Failed to open {}", path.as_ref().display()))?;
         let reader = BufReader::new(file);
-        let mut session = Self::new();
+        let mut session = Self::new_with_config(config);
         for (idx, line) in reader.lines().enumerate() {
             let line = line?;
             let trimmed = line.trim();

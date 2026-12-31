@@ -19,6 +19,10 @@ use tokio::sync::mpsc;
     long_about = "Intercept JSON-RPC / SSE / Streamable HTTP traffic in real time, inspect tool calls on a timeline, estimate token costs, detect credential leaks & token bloat, and replay requests."
 )]
 struct Cli {
+    /// Path to a custom mcpscope.toml config file
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -129,6 +133,7 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let config = mcpscope::config::load_config(cli.config.as_deref())?;
 
     match cli.command {
         Commands::Demo { model } => {
@@ -137,7 +142,7 @@ async fn main() -> Result<()> {
                 run_demo_stream(tx).await;
             });
             run_tui(
-                Session::new(),
+                Session::new_with_config(&config),
                 Some(rx),
                 TuiConfig {
                     mode_label: "DEMO (live simulation)".to_string(),
@@ -187,7 +192,7 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| "mcpscope-proxy.jsonl".to_string());
 
                 run_tui(
-                    Session::new(),
+                    Session::new_with_config(&config),
                     Some(rx),
                     TuiConfig {
                         mode_label: format!("PROXY {listen} → {target}"),
@@ -217,7 +222,7 @@ async fn main() -> Result<()> {
             target,
             model,
         } => {
-            let session = Session::load_jsonl(&file)?;
+            let session = Session::load_jsonl_with_config(&file, &config)?;
             run_tui(
                 session,
                 None,
@@ -237,7 +242,7 @@ async fn main() -> Result<()> {
             format,
             fail_on_leak,
         } => {
-            let session = Session::load_jsonl(&file)?;
+            let session = Session::load_jsonl_with_config(&file, &config)?;
             let pricing = find_model(&model);
             let cost = session.estimated_cost(pricing);
             let stats = session.tool_stats();
@@ -299,7 +304,7 @@ async fn main() -> Result<()> {
             target,
             cmd,
         } => {
-            let session = Session::load_jsonl(&file)?;
+            let session = Session::load_jsonl_with_config(&file, &config)?;
             let event = session
                 .events
                 .iter()
